@@ -1,0 +1,122 @@
+name: Build and Release APKs
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: 'Release tag (leave blank to auto-generate from versionName)'
+        required: false
+        type: string
+        default: ''
+      release_name:
+        description: 'Release title (leave blank to use tag)'
+        required: false
+        type: string
+        default: ''
+      build_type:
+        description: 'Build variant'
+        required: true
+        type: choice
+        options:
+          - release
+          - debug
+        default: release
+      prerelease:
+        description: 'Mark release as pre-release'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Configure local.properties
+        env:
+          NUVIO_SUPABASE_URL: ${{ secrets.NUVIO_SUPABASE_URL }}
+          NUVIO_SUPABASE_ANON_KEY: ${{ secrets.NUVIO_SUPABASE_ANON_KEY }}
+          TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}
+        run: |
+          {
+            echo "UPDATE_OWNER=${{ github.repository_owner }}"
+            echo "UPDATE_REPO=${{ github.event.repository.name }}"
+            echo "DOVI_NATIVE_ENABLED=false"
+            echo "USE_LOCAL_FFMPEG_DECODER=false"
+            if [ -n "$NUVIO_SUPABASE_URL" ]; then echo "NUVIO_SUPABASE_URL=$NUVIO_SUPABASE_URL"; fi
+            if [ -n "$NUVIO_SUPABASE_ANON_KEY" ]; then echo "NUVIO_SUPABASE_ANON_KEY=$NUVIO_SUPABASE_ANON_KEY"; fi
+            if [ -n "$TMDB_API_KEY" ]; then echo "TMDB_API_KEY=$TMDB_API_KEY"; fi
+          } > local.properties
+
+      - name: Make gradlew executable
+        run: chmod +x gradlew
+
+      - name: Build APKs
+        env:
+          BUILD_TYPE: ${{ inputs.build_type || 'release' }}
+          CI_USE_DEBUG_SIGNING: "true"
+        run: |
+          if [ "$BUILD_TYPE" = "debug" ]; then
+            ./gradlew --no-daemon assembleFullDebug
+          else
+            ./gradlew --no-daemon assembleFullRelease
+          fi
+
+      - name: Determine release tag
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ -n "${{ inputs.tag_name }}" ]; then
+            TAG="${{ inputs.tag_name }}"
+          elif [[ "${{ github.ref }}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+          else
+            VERSION=$(grep -m1 'versionName = ' app/build.gradle.kts | sed -E 's/.*"([^"]+)".*/\1/')
+            TAG="v${VERSION:-1.0.0}-build.${{ github.run_number }}"
+          fi
+          TITLE="${{ inputs.release_name }}"
+          if [ -z "$TITLE" ]; then
+            TITLE="Nuvio $TAG"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "title=$TITLE" >> "$GITHUB_OUTPUT"
+
+      - name: Collect APKs
+        id: apks
+        run: |
+          mkdir -p dist
+          find app/build/outputs/apk/full -name "*.apk" -exec cp {} dist/ \;
+          ls -lh dist/
+
+      - name: Upload APK artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: nuvio-apks-${{ steps.meta.outputs.tag }}
+          path: dist/*.apk
+          if-no-files-found: error
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: ${{ steps.meta.outputs.title }}
+          prerelease: ${{ inputs.prerelease || false }}
+          generate_release_notes: true
+          files: dist/*.apk
